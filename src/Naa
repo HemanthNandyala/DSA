@@ -1,0 +1,113 @@
+1.	Project Overview
+Business problem solved: Visa Direct/Earthport moves money across borders (payouts, wallet payments, credits) for merchants and processors. Every such movement —
+and, separately, every new payer/beneficiary identity a merchant wants to use in the future — must be checked against global sanctions/watchlists before money
+moves, to satisfy AML/OFAC/sanctions regulatory obligations. Screening every transaction synchronously and from scratch is slow and expensive; screening the same
+recurring identities repeatedly is wasteful.
+Stakeholders / end users:
+o	Compliance analysts (use the COMP web UI — ComplianceEventControler/ComplianceEventVisaControl ler — to hold/release/reject/annotate flagged cases).
+o	Visa Direct merchants/processors (submit payouts via Sys2; separately submit batches of sender/recipient identities to PGL for pre-clearance).
+o	Treasury/operations staff (Sys2 journals, statement reconciliation).
+o	Internal Visa engineering/SRE teams operating all three services.
+Process before this solution (inferred): Earthport's legacy model screened identities only at time-of-payout, inline in the Sys2 payout flow, via direct RabbitMQ
+hand-off to COMP — no pre-clearance path existed. There was no way for a merchant to get an identity "pre-approved" ahead of a transaction; every payout
+re-incurred full screening latency.
+Why this solution was introduced: The pre-goodlisting (PGL) service was added as a new product on top of the existing Sys2↔COMP screening pipeline — letting
+merchants batch-submit sender/recipient parties for screening before a payout is even initiated. A cleared ("goodlisted") entity can then be referenced by future
+payouts with reduced friction. This explains why PGL reuses COMP's exact screening engine (CLink + Drools/RHDM) rather than building a new one, and why COMP's
+internal domain model (COA_COMPLIANCE_AGGREGATE) treats PGL requests as just another kind of compliance aggregate alongside payouts, wallet payments, and payin
+credits.
+Challenges/inefficiencies addressed:
+o	Redundant full-screening latency on repeat merchant identities.
+o	No standalone "compliance-as-a-service" surface for merchants outside the payout lifecycle.
+o	(Visible in COMP's code as caasV3ScreeningProducer/"CaaS migration status" fields) — evidence of an ongoing migration from the legacy CLink-command pipeline to
+a newer bitmap/entity-ID-based "CaaS v3" screening model (compliance-entity-enricher module), run in parallel per-merchant via a CaasMigrationStatus flag.
+---
+2.	End-to-End Business Flow
+There are two distinct, parallel business flows feeding the same compliance engine (COMP):
+Flow A — Payout-time screening (Sys2 → COMP → Sys2)
+1.	A merchant/processor triggers a payout in Sys2 (cross-border payment, wallet payment, or compliance credit).
+2.	Sys2's ComplianceScreeningDispatcher computes the payout amount in GBP and publishes a NEW_PAYOUT/RE_SCREENING_PAYOUT event on RabbitMQ
+3.
+4.	COMP's PayoutEventConsumer receives it, persists a ComplianceEventAggregate (COA), and runs it through the CLink screening + Drools/RHDM rules pipeline (or the
+newer CaaS v3 bitmap pipeline, depending on merchant migration status).
+5.	Compliance analysts may intervene via the COMP UI (hold/release/reject/add note) if a possible match is raised.
+6.	On resolution, COMP's PayoutAggregateCompleteListenerImpl publishes a Release or Reject disposition back to Sys2 over RabbitMQ.
+7.	Sys2's compliance consumers (PaymentStateChangeEventConsumer, etc.) update the payout's state and continue/abort settlement.
+8.	Sanctions-list refresh events trigger COMP to automatically re-screen (RescreeningRoutingKey.CLINK_DATA_REFRESHED) previously cleared payouts — feeding back
+into step 2 as RE_SCREENING_PAYOUT.
+Flow B — Pre-goodlisting (Merchant → PGL → COMP → PGL → Merchant)
+1.	A merchant/processor batch-submits sender/recipient identities via POST /api/v1/screening-request to PGL.
+2.	PGL validates structure, checks idempotency (SHA-256 hash of the batch), and checks the merchant's PRE_GOODLISTING feature entitlement (cached from the VD
+Merchant Profile API).
+3.	PGL splits the batch into individual sender/recipient entities, persists them, and publishes each to a Kafka "raw" topic.
+4.	A PGL consumer enriches each entity via the external VAS Enrichment API, maps it into COMP's request format, and republishes to an "enriched" Kafka topic.
+5.	A second PGL consumer submits the enriched entity to COMP via POST /COMP/api/screeningRequest (COMP's PreGoodListingRequestController).
+6.	COMP persists it as a PGL_PRE_GOOD_LISTING record (FK'd to the same COA_COMPLIANCE_AGGREGATE used by payout screening), fans it out internally over RabbitMQ to
+payer/beneficiary/beneficiary-bank screening queues, and runs the same CLink/RHDM decisioning as Flow A.
+7.	COMP calls back PGL via POST /api/v1/screeningCallback with {requestId, aggregateStatus} (ACCEPTED/REJECTED/HOLD/RFI).
+8.	PGL updates the entity's status/sub-status; once a whole batch resolves, BatchNotificationServiceImpl sends a daily completion callback to the merchant's
+Validation Notification API and logs it to BATCH_NOTIFICATION_HISTORY.
+Key decision points: entitlement gate (PGL), idempotency/duplicate checks (PGL), CLink match/no-match/whitelist result, Drools/RHDM policy evaluation, human
+hold/release/reject (COMP UI), terminal vs. intermediate status (ACCEPTED/REJECTED = terminal; HOLD/RFI = intermediate, awaiting analyst or more info).
+---
+3.	Repository-Wise Analysis
+3.1 EPS-java-enterprise (Sys2)
+o	Purpose: Core Java EE cross-border payments platform — payouts, virtual accounts, merchant onboarding, journals/treasury, bank statement reconciliation,
+o
+o	Stack: Java 8, Spring 5.3 (XML config), Hibernate 5.6 (.hbm.xml), IBM DB2, RabbitMQ/Spring AMQP, EJB + Spring bridging via Sys2SpringBeanAutowiringInterceptor,
+packaged as EAR, deployed to WebSphere 9.0 (with an in-flight Jakarta EE 9 modernization track visible via a second application.xml).
+o	Structure: java-modules (shared libs/domain/DAO), ejb-apps (business logic EJBs), web-apps (ep-web-integration REST/Batch/RabbitMQ, ep-web-eps/ep-web-ws-router
+SOAP, ep-web-admin-v4 ops UI), enterprise-apps (EAR assembly), config/database-files (versioned DB2 DDL patches).
+o	Entry points: EJB session beans (PayoutServiceBean, ActionComplianceEventEJB), Spring MVC REST controllers, RabbitMQ consumers, Spring Batch job launchers, a
+SOAP MerchantAPI.wsdl.
+o	DB: DB2, .hbm.xml mappings, DAO pattern; key tables FTR_FINANCIAL_TRANSACTION, FTP_FTR_PAYOUT, FTJ_FTR_JOURNAL, STL_STATEMENT_LINE,
+o
+o	Key logic: ACR FX reconciliation, 4-level dual-approval journal workflow, 18-handler statement-matching chain, ComplianceScreeningDispatcher (the COMP
+integration point).
+o	Deployment: Jenkins (vpl-shared-library) → AppData/DB/Ansible/Build/IT/Security-scan stages → EAR to WebSphere; GitHub Actions delegates to shared
+o
+o	Confirmed integration: publishes payout events to COMP over RabbitMQ (exchange.Sys2.newFinancialTransaction) and consumes disposition events back — verified
+from both sides (Sys2's NewPayoutInstructionListener/COMP's PayoutEventConsumer, whose Javadoc literally reads "consumes payout instruction Json events... from
+o
+3.2 COM_1-COMP (COMP)
+o	Purpose: Sanctions/AML compliance screening engine — the shared decisioning core for both payout-time screening (from Sys2) and pre-goodlisting screening (from
+o
+o	Stack: Java 17, Spring Boot 3.5, DB2, RabbitMQ (primary) + Kafka dependency present but unused by active code, Drools/KIE Server (RHDM) for rules, Angular
+front end, containerizing (moving off WAR/WebSphere onto executable JAR + Vault-injected secrets + K8s-style split management port).
+o	Structure: ep-web-compliance (main app: controllers, RabbitMQ, Drools/CLink integration), COMP-common (shared DTOs/routing keys/constants),
+compliance-entity-enricher (CaaS v3 bitmap entity-ID generation, standalone build), COMP-database/database-files (Liquibase DB2 schema), ep-COMP-appdata (15
+environment property overlays), ep-perf-test (JMeter, incl. CLink hit/miss load scenarios).
+o	Entry point: Application.java (@SpringBootApplication), management port 8081.
+o	APIs: PreGoodListingRequestController (/api/screeningRequest, from PGL), ComplianceEventController/ComplianceEventVisaController (analyst case management),
+ScreeningReplayController, SanctionFileUpdateController.
+o	DB: DB2 schema COMP.; central aggregate COA_COMPLIANCE_AGGREGATE; PGL_PRE_GOOD_LISTING FKs into it; SST/SSE/SSA sanctions screening tables; CLM/CLR/CWI CLink
+result tables; VSE/VSR Visa-specific screening.
+o	Key logic: PglCallBackRestClient (callback to PGL), PreGoodListingRabbitMQConfiguration (internal PGL entity fan-out),
+DecisionManagerComplianceChecksExecutor/KIEServiceRESTClient (Drools/RHDM dispatch), PayoutEventConsumer/PayoutAggregateCompleteListenerImpl (Sys2 integration,
+confirmed by direct read).
+o	Deployment: legacy Jenkins WAR pipeline + a newer GitHub Actions containerization pipeline (CONTAINERIZATION-DEMO.md), 15 Spring profile overlays, local dev
+topology (start-local-containers.ps1) running DB2+RabbitMQ (COMP's own stack) alongside Postgres+Kafka containers named pgl-postgres/pgl-kafka for PGL integration
+o
+o	Two confirmed external integrations: Sys2 (RabbitMQ only) and PGL (REST + internal RabbitMQ) — both funnel into the same CLink/RHDM decisioning and the same
+COA_COMPLIANCE_AGGREGATE table.
+3.3 cmsvd-pre-goodlisting-service (PGL)
+o	Purpose: Intake/orchestration gateway for the pre-goodlisting product — validates, entitlement-gates, enriches, and routes merchant-submitted identity batches
+to COMP, then relays results back to merchants.
+o	Stack: Java 17, Spring Boot (Visa's internal @DDPSpringBootApplication/DDP-GPD platform stack), PostgreSQL, Kafka (Kerberized, via Visa's
+kafka-producer/consumer-starter — not vanilla Spring Kafka), MapStruct, on-prem VM/middleware deployment (no Docker/Helm found).
+o	Structure: two-module Maven parent — cmsvd-pre-goodlisting-service (app) and cmsvd-pre-goodlisting-database (Liquibase).
+o	Entry point: PreGoodlistingServiceApplication (@DDPSpringBootApplication), HTTPS 8443, management port 8081.
+o	APIs: POST /api/v1/screening-request (intake), POST /api/v1/screeningCallback (from COMP), POST /api/v1/batch-screening-callback/trigger, POST
+/api/v1/vdmerchantprofile/cache/refresh, GET /admin/pingcheck.
+o	DB: Postgres — SCREENING_REQUEST, SCREENING_ENTITY, SCREENING_ENTITY_PAYLOAD (PII-masked by default), SCREENING_REQUEST_STATUS, BATCH_NOTIFICATION_HISTORY,
+MERCHANT (feature-flag cache).
+o	External calls (all via Visa's IRestResource): COMP-screening-api (→ COMP), vas-enrichment-api (sender/recipient enrichment), validation-notification-api
+(merchant callback), vdmerchantprofile-api (entitlement source).
+o	Key logic: SHA-256 idempotency hashing, PGL001–PGL017 structured error codes, entitlement gate on PRE_GOODLISTING feature flag, sub-status–gated Kafka
+redelivery (shouldInvokeVASEnrichment/shouldInvokeCOMPScreening), differentiated 4xx/5xx retry-vs-DLQ-vs-fail-notify policy per integration, PII minimization by
+o
+o	Deployment: GitHub Actions → shared Jenkins-backed cmsvd-tase-gha-workflows; on-prem property-overlay deployment (OCE/OCC/SBX/VCMS/PRODB2B data centers),
+Kerberized Kafka auth.
+---
+
+Let me know do u need any HLD, LLD as well or is this sufficent enough
