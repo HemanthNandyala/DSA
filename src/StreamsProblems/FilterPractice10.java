@@ -1,6 +1,7 @@
 package StreamsProblems;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -26,6 +27,7 @@ public class FilterPractice10 {
         List<String> longestWords = words.stream().filter(word -> word.length() == maxLength).toList();
         System.out.println("Longest words list : " + longestWords);
 
+        words.stream().max((a1,a2)->(a1.length()-a2.length())).get().length();
 
 
 

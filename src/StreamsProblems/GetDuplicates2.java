@@ -7,7 +7,7 @@ import java.util.List;
 
 class GetDuplicates2 {
     static void main() {
-        List<Integer> input = Arrays.asList(1, 2, 3, 2, 4, 3, 5, 1);
+        List<Integer> input = Arrays.asList(1, 2, 3, 2, 4, 3, 5);
         HashSet<Integer>  seeni = new HashSet<>();
         List<Integer> dup = new ArrayList<>();
         for(Integer i:input)

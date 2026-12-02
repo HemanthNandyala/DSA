@@ -19,6 +19,5 @@ public class CheckAllEven6 {
         boolean checkAnyStringStartsWithA = nameList.stream().anyMatch(element ->element.startsWith("A"));
         System.out.println(checkAnyStringStartsWithA);
 
-
     }
 }
